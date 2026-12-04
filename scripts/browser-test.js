@@ -224,11 +224,14 @@ try {
   assert.match(await client.evaluate("document.querySelector('#status-copy').textContent"), /Globalping probes are ready/u);
 
   await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'measuring'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
   await client.evaluate("document.querySelector('.header-link').click()");
   await waitForExpression(client, "location.hash === '#how-it-works'");
   await client.evaluate('history.back()');
   await waitForExpression(client, "location.hash === ''");
   await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+  await waitForExpression(client, "!document.querySelector('#split-button').disabled");
   assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), false);
   assert.equal(await client.evaluate("document.querySelector('#result-title').textContent"), 'There is no universal first.');
   assert.match(await client.evaluate("document.querySelector('#margin-value').textContent"), /ms$/u);
@@ -261,6 +264,7 @@ try {
   await waitForExpression(client, "JSON.parse(document.querySelector('#raw-certificate').textContent).verification.status === 'mock-revalidated'");
   assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).rawMeasurements.length"), 8);
   assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).measurements.filter((item) => item.accepted).length"), 7);
+  const replayedRoundId = await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).roundId");
 
   await reloadAndWait(client, () => client.evaluate(`(() => {
     const evidence = JSON.parse(document.querySelector('#raw-certificate').textContent);
@@ -273,8 +277,20 @@ try {
     setTimeout(() => location.reload(), 0);
   })()`));
 
+  await waitForExpression(client, "!document.querySelector('#split-button').disabled");
   await client.evaluate("document.querySelector('#split-button').click()");
-  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+  await waitForExpression(client, `(() => {
+    try {
+      const evidence = JSON.parse(document.querySelector('#raw-certificate').textContent);
+      return document.querySelector('#experiment-shell').dataset.state === 'success'
+        && evidence.verification.status === 'mock-validated'
+        && evidence.roundId !== ${JSON.stringify(replayedRoundId)}
+        && evidence.analysis !== null
+        && evidence.events.length === 2;
+    } catch {
+      return false;
+    }
+  })()`);
   assert.equal(await client.evaluate('location.hash'), '');
   const newRoundId = await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).roundId");
   await new Promise((resolve) => setTimeout(resolve, 2_000));
@@ -318,6 +334,185 @@ try {
   await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
   assert.equal(await client.evaluate("document.querySelector('#share-button').disabled"), true);
   assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).measurements.some((item) => item.measurementId === null)"), true);
+  assert.equal(await client.evaluate("document.querySelector('#node-status').dataset.status"), 'limited');
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createCounts['partial-allocation:oci-us-ashburn-1'])"), 4);
+
+  const pollThrottlePageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=poll-throttle` });
+  await pollThrottlePageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+  assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).failures.some((item) => item.httpStatus === 429)"), false);
+
+  const exactBalancePageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=exact-balance` });
+  await exactBalancePageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.status === 'limited'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  assert.match(await client.evaluate("document.querySelector('#status-copy').textContent"), /temporarily exhausted/u);
+
+  const quotaAfterRunPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=quota-after-run` });
+  await quotaAfterRunPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+  await waitForExpression(client, "!document.querySelector('#split-button').disabled");
+  await waitForExpression(client, "fetch('/mock/test/state').then((response) => response.json()).then((state) => state.limitChecks['quota-after-run'] >= 3)");
+  const preservedEvidence = await client.evaluate("document.querySelector('#raw-certificate').textContent");
+  await client.evaluate(`(() => {
+    const evidence = JSON.parse(document.querySelector('#raw-certificate').textContent);
+    delete evidence.rawMeasurements;
+    const bytes = new TextEncoder().encode(JSON.stringify(evidence));
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    const encoded = btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
+    history.replaceState(null, '', '#result=' + encoded);
+  })()`);
+  const preservedHash = await client.evaluate('location.hash');
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "fetch('/mock/test/state').then((response) => response.json()).then((state) => state.limitChecks['quota-after-run'] >= 4)");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.status === 'limited'");
+  assert.equal(await client.evaluate("document.querySelector('#raw-certificate').textContent"), preservedEvidence);
+  assert.equal(await client.evaluate('location.hash'), preservedHash);
+  assert.equal(await client.evaluate("document.querySelector('#result-panel').hidden"), false);
+  await client.evaluate("location.hash = 'how-it-works'");
+  await waitForExpression(client, "location.hash === '#how-it-works'");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.capacityCheck === 'blocked-after-error'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  assert.match(await client.evaluate("document.querySelector('#status-copy').textContent"), /temporarily exhausted/u);
+
+  const slowPreflightPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=slow-preflight` });
+  await slowPreflightPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click(); location.hash = 'how-it-works'");
+  await waitForExpression(client, `fetch('/mock/test/state').then((response) => response.json()).then((state) => state.limitChecks['slow-preflight'] >= 2)`);
+  await client.evaluate("fetch('/mock/test/release-slow-preflight', { method: 'POST' })");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'measuring'");
+  assert.equal(await client.evaluate('location.hash'), '#how-it-works');
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+
+  const shortQuotaPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=short-quota${preservedHash}` });
+  await shortQuotaPageLoaded;
+  await waitForExpression(client, "JSON.parse(document.querySelector('#raw-certificate').textContent).verification.status === 'mock-revalidated'");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.status === 'limited'");
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
+  assert.equal(await client.evaluate("document.querySelector('#experiment-shell').dataset.state"), 'success');
+  await client.evaluate("window.__clockBase = Date.now(); Date.now = () => window.__clockBase + 121_000");
+  await waitForExpression(client, "!document.querySelector('#split-button').disabled");
+  assert.equal(await client.evaluate("document.querySelector('#experiment-shell').dataset.state"), 'success');
+  assert.equal(await client.evaluate("document.querySelector('#split-button-label').textContent"), 'Split spacetime again');
+  assert.doesNotMatch(await client.evaluate("document.querySelector('#status-copy').textContent"), /Quota resets/u);
+
+  const replayGetsBeforeSlowStartup = await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.measurementGetCount)");
+  const slowStartupPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=slow-startup${preservedHash}` });
+  await slowStartupPageLoaded;
+  await waitForExpression(client, `fetch('/mock/test/state').then((response) => response.json()).then((state) => state.measurementGetCount >= ${replayGetsBeforeSlowStartup + 8})`);
+  await client.evaluate("fetch('/mock/test/release-slow-startup', { method: 'POST' })");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.capacityCheck === 'ready'");
+  await waitForExpression(client, "JSON.parse(document.querySelector('#raw-certificate').textContent).verification.status === 'mock-revalidated'");
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.measurementGetCount)"), replayGetsBeforeSlowStartup + 8);
+
+  const staleLimitsPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=stale-limits` });
+  await staleLimitsPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+  await waitForExpression(client, "!document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click(); location.hash = 'result=invalid'");
+  await waitForExpression(client, `fetch('/mock/test/state').then((response) => response.json()).then((state) => state.limitChecks['stale-limits'] >= 5)`);
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.capacityCheck === 'ready'");
+  const createCountBeforeRelease = await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  await client.evaluate("fetch('/mock/test/release-stale-limit', { method: 'POST' })");
+  await waitForExpression(client, "!document.querySelector('#split-button').disabled");
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)"), createCountBeforeRelease);
+  assert.equal(await client.evaluate('location.hash'), '#result=invalid');
+
+  const createThrottleBaseline = await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createThrottleCount)");
+  const earlyCreateThrottlePageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=early-create-throttle` });
+  await earlyCreateThrottlePageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, `fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createThrottleCount > ${createThrottleBaseline})`);
+  await waitForExpression(client, "fetch('/mock/test/state').then((response) => response.json()).then((state) => state.earlyBodyHeld)");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.createCooldown === 'recorded'");
+  await waitForExpression(client, "fetch('/mock/test/state').then((response) => response.json()).then((state) => state.earlyPollHeld)");
+  const createCountBeforeSupersedingRound = await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)");
+  await client.evaluate(`location.hash = ${JSON.stringify(preservedHash.slice(1))}`);
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.capacityCheck === 'create-cooldown'");
+  await client.evaluate("fetch('/mock/test/release-early-body', { method: 'POST' })");
+  await client.evaluate("fetch('/mock/test/release-early-poll', { method: 'POST' })");
+  await waitForExpression(client, "fetch('/mock/test/state').then((response) => response.json()).then((state) => state.finishedCounts['early-create-throttle'] >= 3)");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.runActive === 'false'");
+  await waitForExpression(client, "JSON.parse(document.querySelector('#raw-certificate').textContent).verification.status === 'mock-revalidated'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)"), createCountBeforeSupersedingRound);
+  assert.equal(await client.evaluate('location.hash'), preservedHash);
+
+  const emptyCreatePageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=empty-create-throttle` });
+  await emptyCreatePageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'rate-limited'");
+  assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).failures.filter((item) => item.httpStatus === 429 && item.operation === 'create').length"), 1);
+  assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).failures.filter((item) => item.localReason === 'create-cooldown' && item.httpStatus === null).length"), 4);
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createCounts['empty-create-throttle:oci-ap-sydney-1'])"), 4);
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createCounts['empty-create-throttle:oci-us-ashburn-1'] ?? 0)"), 0);
+  assert.equal(await client.evaluate("document.querySelector('#node-status').dataset.status"), 'limited');
+  const createCountDuringCooldown = await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)");
+  await client.evaluate("location.hash = 'result=invalid'");
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.capacityCheck === 'create-cooldown'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)"), createCountDuringCooldown);
+
+  const resetHeaderPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=reset-header-throttle` });
+  await resetHeaderPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("window.__fixedNow = Date.now(); Date.now = () => window.__fixedNow");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'rate-limited'");
+  assert.match(await client.evaluate("document.querySelector('#status-copy').textContent"), /30:00/u);
+  const createCountBeforeCooldownReload = await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)");
+  await reloadAndWait(client, () => client.send('Page.reload', { ignoreCache: true }));
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.status === 'limited'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  assert.equal(await client.evaluate("fetch('/mock/test/state').then((response) => response.json()).then((state) => state.createRequestCount)"), createCountBeforeCooldownReload);
+
+  const zeroResetPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=zero-reset-throttle` });
+  await zeroResetPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("window.__fixedNow = Date.now(); Date.now = () => window.__fixedNow");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'rate-limited'");
+  assert.match(await client.evaluate("document.querySelector('#status-copy').textContent"), /0:01/u);
+
+  const emptyPollPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=empty-poll-throttle` });
+  await emptyPollPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'success'");
+
+  const longPollPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=long-poll-throttle` });
+  await longPollPageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
+  await client.evaluate("document.querySelector('#split-button').click()");
+  await waitForExpression(client, "document.querySelector('#experiment-shell').dataset.state === 'inconclusive'");
+  assert.equal(await client.evaluate("JSON.parse(document.querySelector('#raw-certificate').textContent).failures.every((item) => item.httpStatus === 429 && item.operation === 'poll')"), true);
 
   const wrongRoundPageLoaded = client.waitForEvent('Page.loadEventFired');
   await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=wrong-round-replay` });
@@ -336,6 +531,18 @@ try {
     setTimeout(() => location.reload(), 0);
   })()`));
   await waitForExpression(client, "document.querySelector('#result-eyebrow').textContent === 'Unverified shared snapshot'");
+
+  const limitedPageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/?scenario=rate-limited` });
+  await limitedPageLoaded;
+  await waitForExpression(client, "document.querySelector('#node-status').dataset.status === 'limited'");
+  assert.equal(await client.evaluate("document.querySelector('#split-button').disabled"), true);
+  assert.match(await client.evaluate("document.querySelector('#status-copy').textContent"), /temporarily exhausted/u);
+
+  const mobilePageLoaded = client.waitForEvent('Page.loadEventFired');
+  await client.send('Page.navigate', { url: `http://127.0.0.1:${webPort}/` });
+  await mobilePageLoaded;
+  await waitForExpression(client, "document.readyState === 'complete' && !document.querySelector('#split-button').disabled");
 
   await client.send('Emulation.setDeviceMetricsOverride', {
     deviceScaleFactor: 1,

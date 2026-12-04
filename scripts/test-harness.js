@@ -7,7 +7,35 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(fileURLToPath(new URL('../web/', import.meta.url)));
 const port = Number.parseInt(process.env.PORT ?? '43173', 10);
 const measurements = new Map();
+const limitChecks = new Map();
+const createCounts = new Map();
+const roundCreateCounts = new Map();
+const finishedCounts = new Map();
 let nextMeasurementId = 1;
+let createRequestCount = 0;
+let createThrottleCount = 0;
+let measurementGetCount = 0;
+let releaseStaleLimit = null;
+let releaseSlowPreflight = null;
+let releaseSlowStartup = null;
+let releaseEarlyPoll = null;
+let earlyPollHeld = false;
+let releaseEarlyBody = null;
+let earlyBodyHeld = false;
+
+function incrementCount(map, key) {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+async function waitUntil(predicate, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error('Mock gate timed out.');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 const nodes = {
   'oci-us-ashburn-1': {
@@ -146,7 +174,53 @@ async function handleMockApi(request, response, url) {
     return;
   }
 
+  if (request.method === 'GET' && url.pathname === '/mock/v1/limits') {
+    const scenario = url.searchParams.get('scenario');
+    const check = (limitChecks.get(scenario) ?? 0) + 1;
+    limitChecks.set(scenario, check);
+    if (scenario === 'stale-limits' && check === 4) {
+      await new Promise((resolve) => {
+        releaseStaleLimit = resolve;
+      });
+      releaseStaleLimit = null;
+    }
+    if (scenario === 'slow-preflight' && check === 2) {
+      await new Promise((resolve) => {
+        releaseSlowPreflight = resolve;
+      });
+      releaseSlowPreflight = null;
+    }
+    if (scenario === 'slow-startup' && check === 1) {
+      await new Promise((resolve) => {
+        releaseSlowStartup = resolve;
+      });
+      releaseSlowStartup = null;
+    }
+    if (scenario === 'quota-after-run' && check >= 5) {
+      sendJson(response, 503, { error: 'Capacity service unavailable.' });
+      return;
+    }
+    const limited = scenario === 'rate-limited'
+      || (scenario === 'short-quota' && check === 1)
+      || (scenario === 'quota-after-run' && check >= 4)
+      || (scenario === 'exact-balance' && check >= 3);
+    sendJson(response, 200, {
+      rateLimit: {
+        measurements: {
+          create: {
+            limit: 250,
+            remaining: limited ? 0 : (scenario === 'exact-balance' ? 8 : 250),
+            reset: limited ? 120 : 3_600,
+            type: 'ip'
+          }
+        }
+      }
+    });
+    return;
+  }
+
   if (request.method === 'POST' && url.pathname === '/mock/v1/measurements') {
+    createRequestCount += 1;
     const body = await readJson(request);
     const tag = body.locations?.[0]?.tags?.[0];
     if (!nodes[tag]) {
@@ -154,16 +228,48 @@ async function handleMockApi(request, response, url) {
       return;
     }
     const query = new URLSearchParams(body.measurementOptions?.request?.query);
+    const scenario = query.get('scenario');
+    const round = query.get('round');
+    incrementCount(createCounts, `${scenario}:${tag}`);
+    incrementCount(roundCreateCounts, `${scenario}:${round}:${tag}`);
     if (query.get('scenario') === 'partial-allocation'
         && tag === 'oci-ap-sydney-1'
         && Number(query.get('sample')) === 4) {
-      sendJson(response, 429, { error: 'Simulated allocation limit.' }, { 'retry-after': '60' });
+      await waitUntil(() => (roundCreateCounts.get(`partial-allocation:${round}:oci-us-ashburn-1`) ?? 0) === 4);
+      sendJson(response, 429, { error: 'The gate is purple.' }, { 'retry-after': '60' });
+      createThrottleCount += 1;
+      return;
+    }
+    if (['early-create-throttle', 'empty-create-throttle', 'reset-header-throttle', 'zero-reset-throttle'].includes(scenario)
+        && tag === 'oci-ap-sydney-1'
+        && Number(query.get('sample')) === 4) {
+      response.writeHead(429, {
+        'access-control-allow-origin': '*',
+        'cache-control': 'no-store',
+        ...(scenario === 'reset-header-throttle'
+          ? { 'x-ratelimit-reset': '1800' }
+          : scenario === 'zero-reset-throttle'
+            ? { 'x-ratelimit-reset': '0' }
+            : { 'retry-after': '60' })
+      });
+      createThrottleCount += 1;
+      if (scenario === 'early-create-throttle') {
+        response.flushHeaders();
+        earlyBodyHeld = true;
+        await new Promise((resolve) => {
+          releaseEarlyBody = resolve;
+        });
+        releaseEarlyBody = null;
+        earlyBodyHeld = false;
+      }
+      response.end();
       return;
     }
     const id = `mock-measurement-${nextMeasurementId}`;
     nextMeasurementId += 1;
     measurements.set(id, {
       id,
+      pollThrottled: false,
       polls: 0,
       request: body,
       sample: Number(query.get('sample')),
@@ -175,9 +281,39 @@ async function handleMockApi(request, response, url) {
 
   const match = /^\/mock\/v1\/measurements\/([^/]+)$/u.exec(url.pathname);
   if (request.method === 'GET' && match) {
+    measurementGetCount += 1;
     const record = measurements.get(match[1]);
     if (!record) {
       sendJson(response, 404, { error: 'Measurement not found.' });
+      return;
+    }
+    const scenario = new URLSearchParams(record.request.measurementOptions.request.query).get('scenario');
+    if (scenario === 'early-create-throttle' && record.sample === 1 && !record.earlyPollReleased) {
+      earlyPollHeld = true;
+      await new Promise((resolve) => {
+        releaseEarlyPoll = resolve;
+      });
+      releaseEarlyPoll = null;
+      earlyPollHeld = false;
+      record.earlyPollReleased = true;
+    }
+    if (scenario === 'empty-poll-throttle' && !record.pollThrottled) {
+      record.pollThrottled = true;
+      response.writeHead(429, {
+        'access-control-allow-origin': '*',
+        'cache-control': 'no-store'
+      });
+      response.end();
+      return;
+    }
+    if (scenario === 'long-poll-throttle' && !record.pollThrottled) {
+      record.pollThrottled = true;
+      sendJson(response, 429, { error: 'Please wait.' }, { 'retry-after': '3600' });
+      return;
+    }
+    if (scenario === 'poll-throttle' && !record.pollThrottled) {
+      record.pollThrottled = true;
+      sendJson(response, 429, { error: 'The moon is temporarily unavailable.' }, { 'retry-after': '1' });
       return;
     }
     record.polls += 1;
@@ -197,6 +333,7 @@ async function handleMockApi(request, response, url) {
     if (record.polls >= 3) {
       await new Promise((resolve) => setTimeout(resolve, 1_500));
     }
+    incrementCount(finishedCounts, scenario);
     sendJson(response, 200, finishedMeasurement(record));
     return;
   }
@@ -209,6 +346,44 @@ const server = http.createServer(async (request, response) => {
   try {
     if (url.pathname === '/healthz') {
       sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (request.method === 'GET' && url.pathname === '/mock/test/state') {
+      sendJson(response, 200, {
+        createRequestCount,
+        createThrottleCount,
+        earlyPollHeld,
+        createCounts: Object.fromEntries(createCounts),
+        earlyBodyHeld,
+        finishedCounts: Object.fromEntries(finishedCounts),
+        limitChecks: Object.fromEntries(limitChecks),
+        measurementGetCount
+      });
+      return;
+    }
+    if (request.method === 'POST' && url.pathname === '/mock/test/release-stale-limit') {
+      releaseStaleLimit?.();
+      sendJson(response, 200, { released: releaseStaleLimit !== null });
+      return;
+    }
+    if (request.method === 'POST' && url.pathname === '/mock/test/release-slow-preflight') {
+      releaseSlowPreflight?.();
+      sendJson(response, 200, { released: releaseSlowPreflight !== null });
+      return;
+    }
+    if (request.method === 'POST' && url.pathname === '/mock/test/release-slow-startup') {
+      releaseSlowStartup?.();
+      sendJson(response, 200, { released: releaseSlowStartup !== null });
+      return;
+    }
+    if (request.method === 'POST' && url.pathname === '/mock/test/release-early-poll') {
+      releaseEarlyPoll?.();
+      sendJson(response, 200, { released: releaseEarlyPoll !== null });
+      return;
+    }
+    if (request.method === 'POST' && url.pathname === '/mock/test/release-early-body') {
+      releaseEarlyBody?.();
+      sendJson(response, 200, { released: releaseEarlyBody !== null });
       return;
     }
     if (url.pathname.startsWith('/mock/')) {

@@ -167,6 +167,11 @@ h1 {
   box-shadow: 0 0 0 5px rgba(255, 120, 147, 0.12);
 }
 
+.node-status[data-status="limited"] .status-light {
+  background: #ffc96b;
+  box-shadow: 0 0 0 5px rgba(255, 201, 107, 0.12);
+}
+
 .primary-button,
 .secondary-button,
 .text-button {

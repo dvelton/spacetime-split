@@ -72,6 +72,7 @@ Open http://127.0.0.1:43173. The local harness uses deterministic mock Globalpin
 
 - An anonymous Globalping user receives 250 free tests per hour per IP under its current published limits.
 - One Spacetime Split run uses eight tests: four events at each location.
+- The site checks the remaining allowance before starting. If fewer than eight tests remain, it disables the button and shows the reset countdown instead of launching a doomed round.
 - Globalping says measurements are typically available for about six months.
 - The site does not proxy visitors, pool identities, or try to bypass rate limits.
 - GitHub Pages, Globalping, and Fastly can change their APIs or infrastructure. The validation code rejects unexpected probes, POPs, targets, round identifiers, and response formats rather than guessing.

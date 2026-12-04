@@ -42,6 +42,59 @@ const elements = {
 
 let currentEvidence = null;
 let renderGeneration = 0;
+let quotaBlocked = false;
+let quotaTimer = null;
+let quotaResetAtMs = 0;
+const createCooldownStorageKey = `spacetime-split:create-cooldown:${config.testScenario ?? 'live'}`;
+let createCooldownUntilMs = readStoredCreateCooldown();
+let capacityGeneration = 0;
+let activeRun = false;
+let activeReplayGeneration = null;
+
+class RequestError extends Error {
+  constructor(message, { operation, retryAfter, status }) {
+    super(message);
+    this.name = 'RequestError';
+    this.operation = operation;
+    this.retryAfter = retryAfter;
+    this.status = status;
+  }
+}
+
+class LocalCooldownError extends Error {
+  constructor(retryAfter) {
+    super('Globalping is still cooling down new measurements.');
+    this.name = 'LocalCooldownError';
+    this.localReason = 'create-cooldown';
+    this.operation = 'create';
+    this.retryAfter = retryAfter;
+  }
+}
+
+function readStoredCreateCooldown() {
+  try {
+    const stored = Number(sessionStorage.getItem(createCooldownStorageKey));
+    if (Number.isFinite(stored) && stored > Date.now()) {
+      return stored;
+    }
+    sessionStorage.removeItem(createCooldownStorageKey);
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+function persistCreateCooldown() {
+  try {
+    if (createCooldownUntilMs > Date.now()) {
+      sessionStorage.setItem(createCooldownStorageKey, String(createCooldownUntilMs));
+    } else {
+      sessionStorage.removeItem(createCooldownStorageKey);
+    }
+  } catch {
+    // The in-memory deadline still protects this page when storage is unavailable.
+  }
+}
 
 function formatNumber(value, maximumFractionDigits = 2) {
   return new Intl.NumberFormat('en-US', { maximumFractionDigits }).format(value);
@@ -55,6 +108,12 @@ function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+function formatCountdown(totalSeconds) {
+  const seconds = Math.max(0, Math.ceil(totalSeconds));
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
 function setExperimentState(state, label) {
   elements.experimentShell.dataset.state = state;
   elements.experimentState.textContent = label;
@@ -64,27 +123,196 @@ function createRoundId() {
   return crypto.randomUUID();
 }
 
-async function fetchJson(url, options = {}, timeoutMs = config.measurementTimeoutMs) {
+async function fetchJson(url, options = {}, timeoutMs = config.measurementTimeoutMs, operation = 'request') {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { ...options, cache: 'no-store', signal: controller.signal });
-    let body;
+    const retryAfterHeader = response.headers.get('retry-after');
+    const retryAfter = retryAfterHeader === null ? null : Number(retryAfterHeader);
+    const normalizedRetryAfter = Number.isFinite(retryAfter) ? retryAfter : null;
+    const rateLimitResetHeader = response.headers.get('x-ratelimit-reset');
+    const rateLimitReset = rateLimitResetHeader === null ? null : Number(rateLimitResetHeader);
+    const normalizedRateLimitReset = Number.isFinite(rateLimitReset) ? rateLimitReset : null;
+    const hasCreateReset = normalizedRetryAfter !== null || normalizedRateLimitReset !== null;
+    const createCooldownSeconds = hasCreateReset
+      ? Math.max(normalizedRetryAfter ?? 0, normalizedRateLimitReset ?? 0)
+      : 60;
+    if (response.status === 429 && operation === 'create') {
+      recordCreateCooldown(createCooldownSeconds);
+    }
+    let body = null;
     try {
       body = await response.json();
     } catch {
+      if (!response.ok) {
+        body = null;
+      } else {
+        throw new Error(`The public measurement service returned unreadable data (${response.status}).`);
+      }
+    }
+    if (response.ok && body === null) {
       throw new Error(`The public measurement service returned unreadable data (${response.status}).`);
     }
     if (!response.ok) {
+      const message = body?.error?.message ?? body?.error ?? `Request failed with status ${response.status}.`;
       if (response.status === 429) {
-        const retryAfter = response.headers.get('retry-after');
-        throw new Error(`Globalping's anonymous rate limit was reached${retryAfter ? `; retry in ${retryAfter} seconds` : ''}.`);
+        const effectiveRetryAfter = operation === 'create' ? createCooldownSeconds : normalizedRetryAfter;
+        throw new RequestError(
+          `${message}${effectiveRetryAfter !== null ? ` Retry in ${effectiveRetryAfter} seconds.` : ''}`,
+          { operation, retryAfter: effectiveRetryAfter, status: response.status }
+        );
       }
-      throw new Error(body.error?.message ?? body.error ?? `Measurement request failed with status ${response.status}.`);
+      throw new RequestError(message, { operation, retryAfter: null, status: response.status });
     }
     return body;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function clearQuotaTimer() {
+  if (quotaTimer !== null) {
+    clearInterval(quotaTimer);
+    quotaTimer = null;
+  }
+}
+
+function activeCooldownUntilMs() {
+  return Math.max(quotaResetAtMs, createCooldownUntilMs);
+}
+
+function activeReplayOwnsUi() {
+  return activeReplayGeneration !== null && activeReplayGeneration === renderGeneration;
+}
+
+function clearExpiredCooldowns() {
+  const now = Date.now();
+  if (quotaResetAtMs <= now) {
+    quotaResetAtMs = 0;
+  }
+  if (createCooldownUntilMs <= now) {
+    createCooldownUntilMs = 0;
+    persistCreateCooldown();
+  }
+}
+
+function recordCreateCooldown(resetSeconds) {
+  createCooldownUntilMs = Math.max(
+    createCooldownUntilMs,
+    Date.now() + Math.max(1, resetSeconds) * 1_000
+  );
+  persistCreateCooldown();
+  elements.nodeStatus.dataset.createCooldown = 'recorded';
+}
+
+function showQuotaCountdown(preserveExperimentState = false) {
+  clearQuotaTimer();
+  clearExpiredCooldowns();
+  const resetAtMs = activeCooldownUntilMs();
+  const initialRemaining = Math.max(0, (resetAtMs - Date.now()) / 1_000);
+  if (initialRemaining <= 0) {
+    return false;
+  }
+  quotaBlocked = true;
+  elements.splitButton.disabled = true;
+  elements.splitButtonLabel.textContent = currentEvidence ? 'Split spacetime again' : 'Split spacetime';
+  elements.nodeStatus.dataset.status = 'limited';
+  elements.nodeStatus.dataset.capacityCheck = 'blocked';
+  const render = (remaining) => {
+    const countdown = formatCountdown(remaining);
+    elements.statusCopy.textContent = `Globalping's anonymous allowance is temporarily exhausted. Try again in ${countdown}.`;
+    const hasVerifiedVerdict = Boolean(currentEvidence?.analysis && verificationIsTrusted(currentEvidence));
+    if (!preserveExperimentState && !hasVerifiedVerdict) {
+      setExperimentState('rate-limited', `Quota resets in ${countdown}`);
+    }
+  };
+  const update = () => {
+    const remaining = Math.max(0, (activeCooldownUntilMs() - Date.now()) / 1_000);
+    if (remaining <= 0) {
+      clearQuotaTimer();
+      clearExpiredCooldowns();
+      refreshCapacity({ preserveExperimentState }).catch(() => {});
+      return;
+    }
+    render(remaining);
+  };
+  render(initialRemaining);
+  quotaTimer = setInterval(update, 1_000);
+  return true;
+}
+
+function showQuotaLimit(resetSeconds, preserveExperimentState = false) {
+  const resetAtMs = Date.now() + Math.max(1, resetSeconds) * 1_000;
+  quotaResetAtMs = resetAtMs;
+  return showQuotaCountdown(preserveExperimentState);
+}
+
+async function refreshCapacity({ enableButton = true, preserveExperimentState = false } = {}) {
+  const capacityRequest = ++capacityGeneration;
+  elements.nodeStatus.dataset.capacityCheck = 'checking';
+  const limitsUrl = new URL(`${config.apiBaseUrl}/limits`);
+  if (config.testScenario) {
+    limitsUrl.searchParams.set('scenario', config.testScenario);
+  }
+  try {
+    const limits = await fetchJson(limitsUrl, {}, 5_000, 'limits');
+    if (capacityRequest !== capacityGeneration) {
+      return null;
+    }
+    const capacity = limits.rateLimit?.measurements?.create;
+    if (!capacity || !Number.isFinite(capacity.remaining) || !Number.isFinite(capacity.reset)) {
+      throw new Error('Globalping did not return its anonymous capacity.');
+    }
+    if (capacity.remaining < config.requiredTestsPerRun) {
+      if (!showQuotaLimit(capacity.reset, preserveExperimentState)) {
+        queueMicrotask(() => refreshCapacity({ preserveExperimentState }).catch(() => {}));
+      }
+      return false;
+    }
+    const wasQuotaBlocked = quotaBlocked;
+    quotaResetAtMs = 0;
+    if (createCooldownUntilMs > Date.now() && showQuotaCountdown(preserveExperimentState)) {
+      elements.nodeStatus.dataset.capacityCheck = 'create-cooldown';
+      return false;
+    }
+    clearQuotaTimer();
+    quotaBlocked = false;
+    elements.nodeStatus.dataset.status = 'ready';
+    elements.nodeStatus.dataset.capacityCheck = 'ready';
+    elements.statusCopy.textContent = `Anonymous Globalping probes are ready · ${capacity.remaining} tests remain this hour`;
+    if (enableButton && !activeRun) {
+      elements.splitButton.disabled = false;
+      elements.splitButtonLabel.textContent = currentEvidence ? 'Split spacetime again' : 'Split spacetime';
+      if (!activeReplayOwnsUi() && currentEvidence === null) {
+        setExperimentState('idle', 'Standing by');
+      } else if (wasQuotaBlocked && !activeReplayOwnsUi() && elements.experimentShell.dataset.state === 'rate-limited') {
+        setExperimentState(currentEvidence ? 'inconclusive' : 'idle', currentEvidence ? 'Previous window incomplete' : 'Standing by');
+      }
+    }
+    return true;
+  } catch (error) {
+    if (capacityRequest !== capacityGeneration) {
+      return null;
+    }
+    if (activeCooldownUntilMs() > Date.now() && showQuotaCountdown(preserveExperimentState)) {
+      elements.nodeStatus.dataset.capacityCheck = 'blocked-after-error';
+      return false;
+    }
+    quotaBlocked = false;
+    elements.nodeStatus.dataset.status = 'error';
+    elements.nodeStatus.dataset.capacityCheck = 'error';
+    elements.statusCopy.textContent = `Could not check Globalping capacity: ${error.message}`;
+    if (enableButton && !activeRun) {
+      elements.splitButton.disabled = false;
+      elements.splitButtonLabel.textContent = currentEvidence ? 'Split spacetime again' : 'Split spacetime';
+      if (!activeReplayOwnsUi() && currentEvidence === null) {
+        setExperimentState('idle', 'Capacity unknown');
+      } else if (!activeReplayOwnsUi() && elements.experimentShell.dataset.state === 'rate-limited') {
+        setExperimentState('inconclusive', 'Previous window incomplete');
+      }
+    }
+    return true;
   }
 }
 
@@ -107,11 +335,15 @@ function measurementRequest(node, query) {
 }
 
 async function createMeasurement(node, query) {
+  if (createCooldownUntilMs > Date.now()) {
+    const retryAfter = Math.ceil((createCooldownUntilMs - Date.now()) / 1_000);
+    throw new LocalCooldownError(retryAfter);
+  }
   const response = await fetchJson(`${config.apiBaseUrl}/measurements`, {
     body: JSON.stringify(measurementRequest(node, query)),
     headers: { 'content-type': 'application/json' },
     method: 'POST'
-  });
+  }, config.measurementTimeoutMs, 'create');
   if (!response.id || response.probesCount !== 1) {
     throw new Error(`Globalping could not allocate the ${node.label} probe.`);
   }
@@ -121,7 +353,26 @@ async function createMeasurement(node, query) {
 async function waitForMeasurement(measurementId) {
   const deadline = performance.now() + config.measurementTimeoutMs;
   while (performance.now() < deadline) {
-    const measurement = await fetchJson(`${config.apiBaseUrl}/measurements/${measurementId}`);
+    const remainingMs = deadline - performance.now();
+    let measurement;
+    try {
+      measurement = await fetchJson(
+        `${config.apiBaseUrl}/measurements/${measurementId}`,
+        {},
+        Math.max(1, Math.min(config.measurementTimeoutMs, remainingMs)),
+        'poll'
+      );
+    } catch (error) {
+      if (error instanceof RequestError && error.status === 429) {
+        const retryMs = Math.max(config.pollIntervalMs, (error.retryAfter ?? 1) * 1_000);
+        if (retryMs >= deadline - performance.now()) {
+          throw error;
+        }
+        await sleep(retryMs);
+        continue;
+      }
+      throw error;
+    }
     if (measurement.status !== 'in-progress') {
       return measurement;
     }
@@ -164,11 +415,15 @@ async function runMeasurement(node, roundId, sample) {
     return { event, measurement, measurementId, node, query, sample, status: 'accepted' };
   } catch (error) {
     return {
+      httpStatus: error.status ?? null,
+      localReason: error.localReason ?? null,
       measurement,
       measurementId,
       node,
+      operation: error.operation ?? null,
       query,
       rejectionReason: error.message,
+      retryAfter: error.retryAfter ?? null,
       sample,
       status: 'rejected'
     };
@@ -241,6 +496,9 @@ function verificationIsTrusted(evidence) {
 
 function displayEvidence(evidence) {
   currentEvidence = evidence;
+  if (!activeRun) {
+    elements.splitButtonLabel.textContent = 'Split spacetime again';
+  }
   const { analysis, events } = evidence;
   const earthOrder = orderForDelta(analysis.deltaTimeSeconds, events);
 
@@ -291,6 +549,9 @@ function displayUnverifiedSnapshot(snapshot, reason) {
     ...snapshot,
     verification: { reason, status: 'unverified-snapshot' }
   };
+  if (!activeRun) {
+    elements.splitButtonLabel.textContent = 'Split spacetime again';
+  }
   elements.resultPanel.hidden = false;
   elements.resultEyebrow.textContent = 'Unverified shared snapshot';
   elements.resultTitle.textContent = 'The public records could not be rechecked.';
@@ -312,6 +573,9 @@ function displayUnverifiedSnapshot(snapshot, reason) {
 
 function displayFailedRound(evidence, reason) {
   currentEvidence = evidence;
+  if (!activeRun) {
+    elements.splitButtonLabel.textContent = 'Split spacetime again';
+  }
   elements.resultPanel.hidden = false;
   elements.resultEyebrow.textContent = 'Measurement window failed validation';
   elements.resultTitle.textContent = 'No usable cross-edge pair was returned.';
@@ -328,29 +592,62 @@ function displayFailedRound(evidence, reason) {
   elements.tieFrameButton.textContent = 'No event pair';
   elements.shareButton.disabled = true;
   elements.rawCertificate.textContent = JSON.stringify(evidence, null, 2);
-  setExperimentState('inconclusive', 'Validation failed');
+  const createLimitFailures = evidence.failures.filter((failure) => (
+    failure.httpStatus === 429 && failure.operation === 'create'
+  ));
+  const createCooldownActive = createLimitFailures.length > 0
+    && createCooldownUntilMs > Date.now()
+    && showQuotaCountdown(false);
+  if (createCooldownActive) {
+    elements.resultEyebrow.textContent = 'Anonymous quota reached';
+    elements.resultTitle.textContent = 'Globalping needs a short reset.';
+    elements.resultSummary.textContent = 'Globalping refused one or more new measurements. The complete attempt ledger is available below.';
+  } else {
+    setExperimentState('inconclusive', 'Validation failed');
+  }
   elements.resultPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 async function runExperiment() {
-  const generation = ++renderGeneration;
-  if (location.hash) {
-    history.replaceState(null, '', `${location.pathname}${location.search}`);
+  if (activeRun) {
+    return;
   }
-  currentEvidence = null;
+  activeRun = true;
+  elements.experimentShell.dataset.runActive = 'true';
+  let generation = null;
+  const resultHashAtClick = location.hash.startsWith('#result=') ? location.hash : null;
   elements.splitButton.disabled = true;
-  elements.splitButtonLabel.textContent = 'Opening the timing window...';
-  elements.resultPanel.hidden = true;
+  elements.splitButtonLabel.textContent = 'Checking public capacity...';
   elements.nodeStatus.dataset.status = 'ready';
-  setExperimentState('measuring', 'Dispatching public probes');
-
-  const roundId = createRoundId();
 
   try {
+    const hasCapacity = await refreshCapacity({
+      enableButton: false,
+      preserveExperimentState: currentEvidence !== null
+    });
+    if (hasCapacity !== true) {
+      elements.splitButtonLabel.textContent = currentEvidence ? 'Split spacetime again' : 'Split spacetime';
+      return;
+    }
+
+    generation = ++renderGeneration;
+    if (resultHashAtClick && location.hash === resultHashAtClick) {
+      history.replaceState(null, '', `${location.pathname}${location.search}`);
+    }
+    currentEvidence = null;
+    elements.resultPanel.hidden = true;
+    setExperimentState('measuring', 'Dispatching public probes');
+
+    const roundId = createRoundId();
     showMeasurementWindow();
     elements.splitButtonLabel.textContent = 'Opening the edge-event window...';
     const sydneyRuns = startMeasurements(config.nodes[1], roundId);
     await sleep(config.dispatchDelayMs);
+    if (config.waitForCreateCooldownBeforeSecondEdge) {
+      while (createCooldownUntilMs <= Date.now()) {
+        await sleep(10);
+      }
+    }
     const virginiaRuns = startMeasurements(config.nodes[0], roundId);
     const outcomes = await Promise.all([...virginiaRuns, ...sydneyRuns]);
     if (generation !== renderGeneration) {
@@ -368,6 +665,10 @@ async function runExperiment() {
       popCode: outcome.event?.node.popCode ?? null,
       query: outcome.query,
       rejectionReason: outcome.rejectionReason ?? null,
+      httpStatus: outcome.httpStatus ?? null,
+      localReason: outcome.localReason ?? null,
+      operation: outcome.operation ?? null,
+      retryAfter: outcome.retryAfter ?? null,
       sample: outcome.sample,
       selected: false
     }));
@@ -381,8 +682,12 @@ async function runExperiment() {
       failures: failures.map((failure) => ({
         edge: failure.node.label,
         measurementId: failure.measurementId,
+        httpStatus: failure.httpStatus,
+        localReason: failure.localReason,
+        operation: failure.operation,
         query: failure.query,
         reason: failure.rejectionReason,
+        retryAfter: failure.retryAfter,
         sample: failure.sample
       })),
       measurements: measurementLedger,
@@ -426,6 +731,12 @@ async function runExperiment() {
       }
     };
     displayEvidence(evidence);
+    const createLimitFailures = failures.filter((failure) => (
+      failure.httpStatus === 429 && failure.operation === 'create'
+    ));
+    if (createLimitFailures.length > 0 && createCooldownUntilMs > Date.now()) {
+      showQuotaCountdown(true);
+    }
   } catch (error) {
     if (generation !== renderGeneration) {
       return;
@@ -435,9 +746,17 @@ async function runExperiment() {
     elements.statusCopy.textContent = error.name === 'AbortError' ? 'The public measurement service timed out.' : error.message;
     elements.nodeStatus.dataset.status = 'error';
   } finally {
-    if (generation === renderGeneration) {
-      elements.splitButton.disabled = false;
+    activeRun = false;
+    elements.experimentShell.dataset.runActive = 'false';
+    if (generation !== null && generation === renderGeneration && !quotaBlocked) {
       elements.splitButtonLabel.textContent = 'Split spacetime again';
+      if (currentEvidence) {
+        await refreshCapacity({ preserveExperimentState: true });
+      } else {
+        elements.splitButton.disabled = false;
+      }
+    } else if (!quotaBlocked) {
+      await refreshCapacity();
     }
   }
 }
@@ -485,7 +804,12 @@ async function revalidateSharedEvidence(snapshot) {
   }
 
   const outcomes = await Promise.all(manifest.map(async (entry) => {
-    const measurement = await fetchJson(`${config.apiBaseUrl}/measurements/${entry.measurementId}`);
+    const measurement = await fetchJson(
+      `${config.apiBaseUrl}/measurements/${entry.measurementId}`,
+      {},
+      config.measurementTimeoutMs,
+      'replay'
+    );
     try {
       const event = parseGlobalpingEvent(measurement, {
         ...entry.node,
@@ -599,6 +923,7 @@ elements.shareButton.addEventListener('click', () => copyShareLink().catch(() =>
 }));
 
 async function loadSharedResult(generation) {
+  activeReplayGeneration = generation;
   try {
     const saved = evidenceFromHash(location.hash);
     if (!saved) {
@@ -626,24 +951,32 @@ async function loadSharedResult(generation) {
       // The unverified display below reports the original validation error.
     }
     displayUnverifiedSnapshot(saved, error.message);
+  } finally {
+    if (activeReplayGeneration === generation) {
+      activeReplayGeneration = null;
+      if (currentEvidence) {
+        elements.splitButtonLabel.textContent = 'Split spacetime again';
+      }
+    }
   }
 }
 
-function initialize() {
+async function initialize() {
   const [virginia, sydney] = config.nodes;
   elements.nodeALabel.textContent = virginia.label;
   elements.nodeARegion.textContent = virginia.region;
   elements.nodeBLabel.textContent = sydney.label;
   elements.nodeBRegion.textContent = sydney.region;
-  elements.statusCopy.textContent = 'Anonymous Globalping probes are ready';
+  elements.statusCopy.textContent = 'Checking anonymous Globalping capacity...';
   elements.nodeStatus.dataset.status = 'ready';
-  elements.splitButton.disabled = false;
-  setExperimentState('idle', 'Standing by');
-
+  elements.splitButton.disabled = true;
+  setExperimentState('idle', 'Checking capacity');
+  const capacityCheck = refreshCapacity();
   if (location.hash.startsWith('#result=')) {
     const generation = ++renderGeneration;
     loadSharedResult(generation);
   }
+  await capacityCheck;
 }
 
 initialize();
@@ -659,15 +992,16 @@ window.addEventListener('hashchange', (event) => {
   const generation = ++renderGeneration;
   currentEvidence = null;
   hideAttempt();
-  elements.splitButton.disabled = false;
+  elements.splitButton.disabled = true;
   elements.splitButtonLabel.textContent = 'Split spacetime';
   if (newIsResult) {
     elements.resultPanel.hidden = true;
     setExperimentState('verifying', 'Revalidating shared records');
+    refreshCapacity().catch(() => {});
     loadSharedResult(generation);
     return;
   }
   elements.resultPanel.hidden = true;
-  elements.statusCopy.textContent = 'Anonymous Globalping probes are ready';
+  refreshCapacity().catch(() => {});
   setExperimentState('idle', 'Standing by');
 });
