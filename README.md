@@ -9,7 +9,7 @@ Visit **https://dvelton.github.io/spacetime-split/** and press **Split spacetime
 1. The page asks public [Globalping](https://globalping.io/) probes in Ashburn and Sydney to fetch the same unique file.
 2. The file is hosted on GitHub Pages, which uses Fastly's global edge network.
 3. Fastly's [`X-Timer`](https://www.fastly.com/documentation/reference/http/http-headers/X-Timer/) header reports when each edge first received its request. [`X-Served-By`](https://www.fastly.com/documentation/reference/http/http-headers/X-Served-By/) identifies the edge location.
-4. The page creates four events at each edge in one short window and selects the closest cross-edge pair, then asks whether light could have traveled between those two events.
+4. The page creates four events at each edge in one short window and selects the closest cross-edge pair. It then checks whether the events are too far apart for either to have affected the other.
 5. Move the observer control to watch the reported order reverse under a Lorentz transformation.
 
 The two events are physical request arrivals at Fastly points of presence. This is more than timing a round-trip ping: the experiment compares two distant events and lets the user change the reference frame used to order them.
