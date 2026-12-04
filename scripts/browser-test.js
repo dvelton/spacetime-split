@@ -166,12 +166,19 @@ async function stopProcess(child) {
     return;
   }
   child.kill('SIGTERM');
-  await Promise.race([
-    new Promise((resolve) => child.once('exit', resolve)),
-    new Promise((resolve) => setTimeout(resolve, 2_000))
+  const exited = await Promise.race([
+    new Promise((resolve) => child.once('exit', () => resolve(true))),
+    new Promise((resolve) => setTimeout(() => resolve(false), 2_000))
   ]);
+  if (exited) {
+    return;
+  }
   if (child.exitCode === null && child.signalCode === null) {
     child.kill('SIGKILL');
+    await Promise.race([
+      new Promise((resolve) => child.once('exit', resolve)),
+      new Promise((resolve) => setTimeout(resolve, 2_000))
+    ]);
   }
 }
 
@@ -569,5 +576,5 @@ try {
   if (server) {
     await stopProcess(server);
   }
-  await rm(userDataDirectory, { force: true, recursive: true });
+  await rm(userDataDirectory, { force: true, maxRetries: 10, recursive: true, retryDelay: 100 });
 }
