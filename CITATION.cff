@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use Spacetime Split in teaching or research, please cite this repository."
+title: "Spacetime Split"
+type: software
+authors:
+  - family-names: "Velton"
+    given-names: "Dan"
+repository-code: "https://github.com/dvelton/spacetime-split"
+url: "https://dvelton.github.io/spacetime-split/"
+license: MIT
+version: 0.2.0
+date-released: 2026-12-04

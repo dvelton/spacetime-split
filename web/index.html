@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#070914">
+    <meta name="description" content="Trigger two real edge events and watch relativity reverse their order.">
+    <title>Spacetime Split</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <div class="noise" aria-hidden="true"></div>
+    <header class="site-header">
+      <a class="wordmark" href="./" aria-label="Spacetime Split home">
+        <span class="wordmark-mark" aria-hidden="true"></span>
+        Spacetime Split
+      </a>
+      <a class="header-link" href="#how-it-works">How it works</a>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="eyebrow">A real relativity experiment</p>
+          <h1 id="hero-title">Make two events that disagree about which came first.</h1>
+          <p class="lede">
+            One button sends public probes toward opposite sides of Earth. Fastly timestamps both
+            arrivals, then the site tests whether light could have traveled between them.
+          </p>
+
+          <div class="node-status" id="node-status" role="status" aria-live="polite">
+            <span class="status-light" aria-hidden="true"></span>
+            <span id="status-copy">Preparing the public measurement network...</span>
+          </div>
+
+          <button class="primary-button" id="split-button" type="button" disabled>
+            <span id="split-button-label">Split spacetime</span>
+            <span class="button-arrow" aria-hidden="true">+</span>
+          </button>
+          <p class="button-note">No account, location permission or special hardware. Each run uses at most 8 free Globalping tests.</p>
+        </div>
+
+        <div class="experiment-shell" id="experiment-shell" data-state="idle">
+          <div class="experiment-topline">
+            <span>Live public measurement</span>
+            <span id="experiment-state">Standing by</span>
+          </div>
+
+          <div class="globe" id="globe" aria-label="Fastly edge events near Virginia and Sydney">
+            <svg viewBox="0 0 800 430" role="img" aria-labelledby="globe-title globe-description">
+              <title id="globe-title">Two edge events on opposite sides of Earth</title>
+              <desc id="globe-description">A stylized globe connects Fastly points of presence near Virginia and Sydney.</desc>
+              <defs>
+                <radialGradient id="globe-fill" cx="45%" cy="38%" r="70%">
+                  <stop offset="0%" stop-color="#1d2852"></stop>
+                  <stop offset="70%" stop-color="#0c1230"></stop>
+                  <stop offset="100%" stop-color="#080b1b"></stop>
+                </radialGradient>
+                <linearGradient id="split-line" x1="0" x2="1">
+                  <stop offset="0%" stop-color="#78f6df"></stop>
+                  <stop offset="50%" stop-color="#f3f6ff"></stop>
+                  <stop offset="100%" stop-color="#ff8ad8"></stop>
+                </linearGradient>
+              </defs>
+              <ellipse class="globe-body" cx="400" cy="215" rx="350" ry="174"></ellipse>
+              <path class="globe-grid" d="M50 215h700M76 155h648M76 275h648"></path>
+              <ellipse class="globe-grid" cx="400" cy="215" rx="225" ry="174"></ellipse>
+              <ellipse class="globe-grid" cx="400" cy="215" rx="85" ry="174"></ellipse>
+              <path class="continent" d="M155 125l52-25 55 18 42 36-20 27-48 5-18 42-39-14-23-44z"></path>
+              <path class="continent" d="M285 235l44 8 26 44-12 77-31 34-20-64-30-49z"></path>
+              <path class="continent" d="M448 106l75-18 87 28 58 42-25 28-68-8-29 26-55-22-48-36z"></path>
+              <path class="continent" d="M582 276l42-14 40 27-18 31-47 4-23-25z"></path>
+              <path class="event-arc" id="event-arc" d="M238 153 Q430 4 629 292"></path>
+              <g class="node node-a" id="node-a" transform="translate(238 153)">
+                <circle class="node-ring" r="21"></circle>
+                <circle class="node-core" r="6"></circle>
+              </g>
+              <g class="node node-b" id="node-b" transform="translate(629 292)">
+                <circle class="node-ring" r="21"></circle>
+                <circle class="node-core" r="6"></circle>
+              </g>
+            </svg>
+
+            <div class="countdown" id="countdown" aria-live="assertive" hidden>
+              <span id="countdown-number">3</span>
+              <small id="countdown-note">timing attempt</small>
+            </div>
+          </div>
+
+          <div class="node-labels">
+            <div>
+              <span class="node-dot node-dot-a" aria-hidden="true"></span>
+              <strong id="node-a-label">Virginia edge</strong>
+              <small id="node-a-region">Ashburn probe to Fastly IAD</small>
+            </div>
+            <div class="node-label-right">
+              <span class="node-dot node-dot-b" aria-hidden="true"></span>
+              <strong id="node-b-label">Sydney edge</strong>
+              <small id="node-b-region">Sydney probe to Fastly WSI/SYD</small>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="result-panel" id="result-panel" hidden aria-live="polite">
+        <div class="result-heading">
+          <p class="eyebrow" id="result-eyebrow">Clock-tolerance test passed</p>
+          <h2 id="result-title">There is no universal first.</h2>
+          <p id="result-summary"></p>
+        </div>
+
+        <div class="result-grid">
+          <article class="order-card">
+            <div class="order-card-topline">
+              <span>Observer velocity</span>
+              <output id="velocity-output" for="velocity-slider">0.000c</output>
+            </div>
+            <input id="velocity-slider" type="range" min="-0.9999999" max="0.9999999" step="0.0000001" value="0" aria-label="Observer velocity along the line from the first node to the second">
+            <div class="velocity-labels" aria-hidden="true">
+              <span>Toward node A</span>
+              <span>Earth frame</span>
+              <span>Toward node B</span>
+            </div>
+            <div class="observer-answer">
+              <span>This observer says</span>
+              <strong id="observer-order">Node A happened first</strong>
+              <small id="observer-gap"></small>
+            </div>
+            <button class="secondary-button" id="tie-frame-button" type="button">Find the frame where they tie</button>
+          </article>
+
+          <article class="facts-card">
+            <dl>
+              <div>
+                <dt>Straight-line distance</dt>
+                <dd id="distance-value">-</dd>
+              </div>
+              <div>
+                <dt>Fastly timestamp gap</dt>
+                <dd id="time-gap-value">-</dd>
+              </div>
+              <div>
+                <dt>Allowed clock disagreement</dt>
+                <dd id="margin-value">-</dd>
+              </div>
+              <div>
+                <dt>Public evidence</dt>
+                <dd id="signature-value">-</dd>
+              </div>
+            </dl>
+            <div class="certificate-actions">
+              <button class="text-button" id="download-button" type="button">Download evidence</button>
+              <button class="text-button" id="share-button" type="button">Copy share link</button>
+            </div>
+          </article>
+        </div>
+
+        <details class="physics-details">
+          <summary>Show the physics and raw measurements</summary>
+          <div class="physics-content">
+            <p>
+              Each event is the instant Fastly reports first receiving a probe request. The site corrects
+              Fastly's documented timestamp formatting quirk, converts both edge locations into an inertial
+              frame, and calculates how much relative clock error the spacelike result could tolerate.
+            </p>
+            <pre id="raw-certificate"></pre>
+          </div>
+        </details>
+      </section>
+
+      <section class="explanation" id="how-it-works" aria-labelledby="explanation-title">
+        <p class="eyebrow">What actually happened</p>
+        <h2 id="explanation-title">The events are real. The disagreement is real too.</h2>
+        <div class="explanation-grid">
+          <article>
+            <span>01</span>
+            <h3>You dispatch two distant probes</h3>
+            <p>Your click asks Globalping probes in Ashburn and Sydney to fetch the same unique URL.</p>
+          </article>
+          <article>
+            <span>02</span>
+            <h3>Fastly timestamps both arrivals</h3>
+            <p>GitHub Pages runs on Fastly. Its X-Timer header records when each edge first received the request.</p>
+          </article>
+          <article>
+            <span>03</span>
+            <h3>The light cone sets the limit</h3>
+            <p>The site shows exactly how far the two edge clocks could disagree before the result stops being spacelike.</p>
+          </article>
+        </div>
+        <p class="honesty-note">
+          Fastly documents microsecond timestamp precision but does not publish an accuracy bound between
+          points of presence. Results are therefore conditional, not certified: the displayed clock-tolerance
+          value is the assumption you must accept. Weak rounds are reported as inconclusive.
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <span>Spacetime Split · Globalping + Fastly</span>
+      <a href="https://github.com/dvelton/spacetime-split">Source code and methodology</a>
+    </footer>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
